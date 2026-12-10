@@ -665,28 +665,32 @@ impl Drop for ThreadTimings {
     }
 }
 
+#[cfg(feature = "profiler")]
 #[doc(hidden)]
 pub fn update_running_task(spawned: SpawnTime, location: &'static std::panic::Location<'_>) {
-    #[cfg(feature = "profiler")]
     journal::begin_foreground_turn();
     THREAD_TIMINGS.with(|timings| {
         timings.lock().update_running_task(spawned, location);
     });
 }
 
+// Without the profiler nothing reads THREAD_TIMINGS, and registering a thread
+// takes GLOBAL_THREAD_TIMINGS: a stalled holder would hang every new thread and exit().
+#[cfg(not(feature = "profiler"))]
+#[doc(hidden)]
+pub fn update_running_task(_: SpawnTime, _: &'static std::panic::Location<'_>) {}
+
+#[cfg(feature = "profiler")]
 #[doc(hidden)]
 pub fn save_task_timing() {
     let yielded_at = YieldTime(Instant::now());
-    #[cfg(feature = "profiler")]
-    {
-        let timing = THREAD_TIMINGS.with(|timings| timings.lock().save_task_timing(yielded_at));
-        journal::record_task_poll(timing);
-    }
-    #[cfg(not(feature = "profiler"))]
-    THREAD_TIMINGS.with(|timings| {
-        timings.lock().save_task_timing(yielded_at);
-    });
+    let timing = THREAD_TIMINGS.with(|timings| timings.lock().save_task_timing(yielded_at));
+    journal::record_task_poll(timing);
 }
+
+#[cfg(not(feature = "profiler"))]
+#[doc(hidden)]
+pub fn save_task_timing() {}
 
 #[doc(hidden)]
 pub fn get_current_thread_task_timings(include_running: TasksIncluded) -> ThreadTaskTimings {
@@ -1640,5 +1644,28 @@ mod tests {
             draw_start: draw_end - Duration::from_millis(2),
             draw_end,
         });
+    }
+}
+
+#[cfg(all(test, not(feature = "profiler")))]
+mod registry_off_tests {
+    use super::*;
+    use std::{sync::mpsc, thread};
+
+    #[test]
+    fn task_hooks_skip_the_thread_registry_without_the_profiler() {
+        let registry = GLOBAL_THREAD_TIMINGS.lock();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        thread::spawn(move || {
+            update_running_task(SpawnTime(Instant::now()), std::panic::Location::caller());
+            save_task_timing();
+            finished_tx.send(()).ok();
+        });
+        let finished = finished_rx.recv_timeout(Duration::from_secs(5));
+        drop(registry);
+        assert!(
+            finished.is_ok(),
+            "a task on a new thread waited on GLOBAL_THREAD_TIMINGS"
+        );
     }
 }
